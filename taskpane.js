@@ -129,7 +129,7 @@ function el(tag, attrs = {}, ...kids) {
 function render() {
   const app = $('#app'); app.innerHTML = '';
   const w = S.wb;
-  if (!w) { app.append(el('p', { class: 'muted' }, px('notCheckbook'))); return; }
+  if (!w) { CD.render(app, false); return; }   // no Questions tab: the crop-data screen works on any workbook with a Crops tab
   $('#title').textContent = tx(w.fam === 'alfalfa' ? 'titleA' : 'title');
   const sp = specs(w);
   app.append(el('p', { class: 'intro' }, tx('intro')));
@@ -157,6 +157,7 @@ function render() {
     const sec5 = el('section'); sp.adv.forEach(s => sec5.append(question(s, S.col))); app.append(sec5);
   }
   app.append(el('button', { class: 'primary', onclick: goSummary }, px('goSummary')));
+  app.append(el('button', { class: 'linkbtn', onclick: () => CD.render($('#app'), true) }, 'Update crop data from GitHub (crop-data)'));
   update();
 }
 
@@ -271,6 +272,8 @@ async function refresh(redraw) {
 
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1800); }
 
+window.renderSetup = () => { $('#title').textContent = tx('title'); render(); };
+
 /* ---------- start ---------- */
 Office.onReady(async () => {
   try { const v = localStorage.getItem('checkbookLang'); if (v !== null) S.lang = +v || 0; } catch (e) { /* ignore */ }
@@ -278,7 +281,7 @@ Office.onReady(async () => {
   $('#lang').addEventListener('change', e => setLanguage(+e.target.value));
   $('#msg').textContent = px('loading');
   try { await refresh(true); }
-  catch (e) { $('#app').innerHTML = ''; $('#app').append(el('p', { class: 'muted' }, px('notCheckbook') + ' (' + (e.message || e) + ')')); return; }
+  catch (e) { S.wb = null; CD.render($('#app'), false); return; }
   // keep the panel in step when someone types in the Questions tab directly
   try {
     await Excel.run(async ctx => {

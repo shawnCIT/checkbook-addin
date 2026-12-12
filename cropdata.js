@@ -6,6 +6,13 @@
 const CD = (() => {
   const SRC = 'https://raw.githubusercontent.com/shawnCIT/crop-data/main/dist/crops_california.json';
   const REPO = 'https://github.com/shawnCIT/crop-data';
+  const DIST = 'https://raw.githubusercontent.com/shawnCIT/crop-data/main/dist/';
+  // Lookups tab blocks: header (start, lower case) of the name column, value columns, published list
+  const LK = [
+    { key: 'soil', file: 'soil_textures.json', list: 'textures', name: 'texture', title: 'Soil textures', prop: 'SoilData',
+      head: 'soil texture', cols: [['saturation', 'sat', 'Saturation (vol %)'], ['field capacity', 'fc', 'Field capacity (vol %)'], ['permanent wilting', 'pwp', 'Wilting point (vol %)']] },
+    { key: 'irr', file: 'irrigation_systems.json', list: 'systems', name: 'system', title: 'Irrigation systems', prop: 'IrrigationData',
+      head: 'irrigation system', cols: [['application efficiency', 'eff', 'Application efficiency']] }];
   // Crops-tab header (start of text, lower case) -> crop-data field. The longest match wins.
   const MAP = [
     ['crop', 'crop'], ['group', 'group'], ['kc initial', 'kc_ini'], ['kc full cover', 'kc_mid'], ['kc mid', 'kc_mid'], ['kc end', 'kc_end'],
@@ -99,6 +106,58 @@ const CD = (() => {
     });
   }
 
+  async function fetchLookups() {
+    const out = {};
+    await Promise.all(LK.map(async L => {
+      try { const r = await fetch(DIST + L.file + '?t=' + Date.now(), { cache: 'no-store' }); if (r.ok) out[L.key] = await r.json(); }
+      catch (e) { /* table not published: skip it */ }
+    }));
+    return out;
+  }
+
+  // Read the soil and irrigation blocks of the Lookups tab and compare them with the published tables.
+  async function readLookups(pubL) {
+    return Excel.run(async ctx => {
+      const ws = ctx.workbook.worksheets.getItemOrNullObject('Lookups');
+      await ctx.sync();
+      if (ws.isNullObject) return null;
+      const r = ws.getRange('A1:Z60'); r.load('values,formulas');
+      let props = null;
+      try { props = ctx.workbook.properties.custom; props.load('items/key,items/value'); } catch (e) { props = null; }
+      await ctx.sync();
+      const V = r.values, F = r.formulas;
+      const prop = k => { if (!props) return null; const p = props.items.find(x => x.key === k); return p ? p.value : null; };
+      const blocks = [];
+      for (const L of LK) {
+        const pub = pubL[L.key]; if (!pub) continue;
+        let hr = -1, hc = -1;
+        for (let i = 0; i < V.length && hr < 0; i++) for (let j = 0; j < V[i].length; j++)
+          if (String(V[i][j]).trim().toLowerCase().startsWith(L.head)) { hr = i; hc = j; break; }
+        if (hr < 0) continue;
+        const cols = L.cols.map(([h, k, lab]) => {
+          for (let j = hc + 1; j < Math.min(hc + 8, V[hr].length); j++) if (String(V[hr][j]).trim().toLowerCase().startsWith(h)) return { j, k, lab };
+          return null;
+        }).filter(Boolean);
+        const byName = new Map(pub[L.list].map(x => [String(x[L.name]).trim().toLowerCase(), x]));
+        const diffs = [], seen = new Set(), notPub = [];
+        for (let i = hr + 1; i < V.length; i++) {
+          const nm = String(V[i][hc]).trim(); if (!nm) break;
+          const x = byName.get(nm.toLowerCase());
+          if (!x) { notPub.push(nm); continue; }
+          seen.add(x.id);
+          for (const c of cols) {
+            if (String(F[i][c.j]).startsWith('=') || x[c.k] === null || x[c.k] === undefined) continue;
+            const a = norm('n', V[i][c.j]), b = norm('n', x[c.k]);
+            if (!same(a, b)) diffs.push({ i, j: c.j, name: nm, lab: c.lab, old: a, nv: b });
+          }
+        }
+        const notWb = pub[L.list].filter(x => !seen.has(x.id)).map(x => x[L.name]);
+        blocks.push({ L, pub, diffs, notPub, notWb, ver: prop(L.prop + 'Version') });
+      }
+      return { blocks, propsOk: !!props };
+    });
+  }
+
   function compare(pub, sh) {
     const items = [], matched = new Set(), groups = new Set();
     for (const row of sh.rows) {
@@ -126,6 +185,7 @@ const CD = (() => {
     const pick = [...document.querySelectorAll('#cdList input[type=checkbox]:checked')];
     const upd = pick.filter(x => x.dataset.t === 'u').map(x => S.items[+x.dataset.n]);
     const add = pick.filter(x => x.dataset.t === 'a').map(x => S.adds[+x.dataset.n]);
+    const lkPick = pick.filter(x => x.dataset.t === 'l').map(x => S.lk.blocks[+x.dataset.n]);
     if (add.length > S.sh.free.length) { toast(`Only ${S.sh.free.length} empty crop rows – untick some crops to add.`); return; }
     const btn = $('#cdApply'); if (btn) btn.disabled = true;
     try {
@@ -147,6 +207,13 @@ const CD = (() => {
             put(i, j, k, c[k]);
           });
         }
+        if (S.lk) {
+          const lw = ctx.workbook.worksheets.getItem('Lookups');
+          for (const b of lkPick) for (const d of b.diffs) lw.getCell(d.i, d.j).values = [[d.nv]];
+          if (S.lk.propsOk) for (const b of S.lk.blocks) if (!b.diffs.length || lkPick.includes(b)) {
+            ctx.workbook.properties.custom.add(b.L.prop + 'Version', String(b.pub.version));
+          }
+        }
         if (S.sh.propsOk) {
           const ids = Object.assign({}, S.sh.ids);
           for (const it of S.items) if (it.c) ids[it.row.name] = it.c.id;
@@ -158,11 +225,11 @@ const CD = (() => {
         }
         await ctx.sync();
       });
-      const n = upd.reduce((a, it) => a + it.diffs.length, 0);
+      const n = upd.reduce((a, it) => a + it.diffs.length, 0) + lkPick.reduce((a, b) => a + b.diffs.length, 0);
       toast(`Crop data ${S.pub.version}: ${n} value${n === 1 ? '' : 's'} updated${add.length ? `, ${add.length} crop${add.length === 1 ? '' : 's'} added` : ''}.`);
       await check();
     } catch (e) {
-      toast('Could not write to the Crops tab: ' + (e && e.message ? e.message : e));
+      toast('Could not write to the workbook: ' + (e && e.message ? e.message : e));
       if (btn) btn.disabled = false;
     }
   }
@@ -172,17 +239,23 @@ const CD = (() => {
     const box = $('#cdBody'); if (!box) return;
     box.innerHTML = ''; box.append(el('p', { class: 'muted' }, 'Checking…'));
     let pub, sh;
-    try { [pub, sh] = await Promise.all([fetchPublished(), readSheet()]); }
+    let lk = null;
+    try {
+      let pubL;
+      [pub, sh, pubL] = await Promise.all([fetchPublished(), readSheet(), fetchLookups()]);
+      try { lk = await readLookups(pubL); } catch (e) { lk = null; }
+    }
     catch (e) { box.innerHTML = ''; box.append(el('p', { class: 'check bad' }, 'Could not check: ' + (e && e.message ? e.message : e))); return; }
     box.innerHTML = '';
     if (!sh) { box.append(el('p', { class: 'muted' }, 'This workbook has no Crops tab. Open an Irrigation Checkbook and click the button again.')); return; }
     if (sh.bad) { box.append(el('p', { class: 'check bad' }, sh.bad)); return; }
     const { items, adds } = compare(pub, sh);
-    S = { pub, sh, items, adds };
+    S = { pub, sh, items, adds, lk };
 
     const st = el('div', { class: 'result' },
       el('div', { class: 'row' }, el('span', {}, 'Published crop table'), el('b', {}, `${pub.version} (${pub.date})`)),
       el('div', { class: 'row' }, el('span', {}, 'This workbook'), el('b', {}, sh.ver ? `${sh.ver} (${sh.date || ''})` : 'not yet updated')));
+    if (lk) for (const b of lk.blocks) st.append(el('div', { class: 'row' }, el('span', {}, `${b.L.title}: published / here`), el('b', {}, `${b.pub.version} / ${b.ver || '–'}`)));
     box.append(st);
     if (pub.change) box.append(el('p', { class: 'muted' }, `Latest change: ${pub.change}`));
 
@@ -213,12 +286,28 @@ const CD = (() => {
         list.append(el('div', { class: 'cd-crop' }, lab));
       });
     }
+    let nLk = 0, lkVer = false;
+    if (lk && lk.blocks.length) {
+      list.append(el('h2', {}, 'Lookups tab: soil textures and irrigation systems'));
+      lk.blocks.forEach((b, n) => {
+        nLk += b.diffs.length; if (b.ver !== String(b.pub.version)) lkVer = true;
+        const head = el('label', { class: 'cd-head' });
+        if (b.diffs.length) head.append(el('input', { type: 'checkbox', checked: 'checked', 'data-t': 'l', 'data-n': String(n) }));
+        head.append(el('b', {}, b.L.title), el('span', { class: 'muted' }, b.diffs.length ? ` · ${b.diffs.length} change${b.diffs.length === 1 ? '' : 's'}` : ' · up to date'));
+        const c = el('div', { class: 'cd-crop' }, head);
+        b.diffs.forEach(d => c.append(el('div', { class: 'cd-diff' }, el('span', {}, `${d.name}: ${d.lab}`), el('span', {}, `${shown('n', d.old)} → `, el('b', {}, shown('n', d.nv))))));
+        if (b.notWb.length) c.append(el('div', { class: 'muted' }, `In crop-data but not on this tab (not added): ${b.notWb.join(', ')}`));
+        if (b.notPub.length) c.append(el('div', { class: 'muted' }, `On this tab but not in crop-data (left as is): ${b.notPub.join(', ')}`));
+        list.append(c);
+      });
+    }
     box.append(list);
-    const needVer = sh.ver !== String(pub.version);
-    if (nChanges || (adds.length && sh.free.length) || needVer) {
+    const needVer = sh.ver !== String(pub.version) || lkVer;
+    const allChanges = nChanges + nLk;
+    if (allChanges || (adds.length && sh.free.length) || needVer) {
       box.append(el('button', { class: 'primary', id: 'cdApply', onclick: apply },
-        nChanges ? `Apply ticked changes` : (needVer ? `Record version ${pub.version} (no value changes)` : 'Add ticked crops')));
-      box.append(el('p', { class: 'muted' }, 'Only value cells on the Crops tab change. Formulas, crop names and your entries on Field Data are not touched. Excel recalculates the fields at once; use Undo history or a saved copy to go back.'));
+        allChanges ? `Apply ticked changes` : (needVer ? `Record the versions (no value changes)` : 'Add ticked crops')));
+      box.append(el('p', { class: 'muted' }, 'Only value cells on the Crops and Lookups tabs change. Formulas, crop names and your entries on Field Data are not touched. Excel recalculates the fields at once; use Undo history or a saved copy to go back.'));
     }
     if (!sh.propsOk) box.append(el('p', { class: 'note' }, 'This Excel version cannot store the crop-data version in the workbook; the values are still updated.'));
   }
@@ -227,7 +316,7 @@ const CD = (() => {
     back = !!canGoBack;
     app.innerHTML = '';
     $('#title').textContent = 'Crop data – update from GitHub';
-    app.append(el('p', { class: 'intro' }, 'Brings the values on this workbook\'s Crops tab (Kc, stage dates, root depths, p / MAD, days) up to date with the published California crop table. You see every change before anything is written.'));
+    app.append(el('p', { class: 'intro' }, 'Brings the values on this workbook\'s Crops tab (Kc, stage dates, root depths, p / MAD, days) and Lookups tab (soil textures, irrigation efficiencies) up to date with the published tables in crop-data. You see every change before anything is written.'));
     app.append(el('div', { id: 'cdBody' }));
     app.append(el('button', { class: 'linkbtn', onclick: check }, 'Check again'));
     app.append(el('a', { class: 'linkbtn', href: REPO, target: '_blank', rel: 'noopener' }, ' Open the crop table on GitHub'));
